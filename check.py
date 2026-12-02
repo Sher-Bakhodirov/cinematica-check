@@ -56,7 +56,7 @@ def build_status(movie_id, movie, sessions):
         "I keep an eye on cinematica.uz and message this chat the moment "
         "tickets for a movie go on sale, so nobody has to keep refreshing the site.",
         "",
-        f"🎬 <b>Watching:</b> {movie['name']}",
+        f"🎬 <b>Watching:</b> {html.escape(movie['name'])}",
     ]
     if start:
         y, m, d = start.split("-")
