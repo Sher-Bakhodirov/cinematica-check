@@ -1,0 +1,32 @@
+name: cinema-watch
+on:
+  schedule:
+    - cron: "*/10 * * * *"   # GitHub may delay runs a few minutes
+  workflow_dispatch:
+
+permissions:
+  actions: write   # lets the job disable itself after notifying
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check availability
+        id: check
+        env:
+          MOVIE_ID: "1057"
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_IDS: ${{ secrets.TELEGRAM_CHAT_IDS }}
+        run: |
+          set +e
+          python3 check.py
+          code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          [ "$code" -eq 10 ] || exit "$code"
+      - name: Stop watching (notification sent)
+        if: steps.check.outputs.code == '10'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow disable cinema-watch --repo "$GITHUB_REPOSITORY"
