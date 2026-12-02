@@ -1,8 +1,9 @@
 // Cloudflare Worker: watches a cinematica.uz movie and notifies Telegram.
-//   cron (every 10 min) -> alert once when sessions appear
-//   GET /status?key=STATUS_KEY -> send the "what I do + current status" message
-//   GET /reset?key=STATUS_KEY  -> forget the sent alert (re-arm)
-// Secrets: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_IDS (comma-separated), STATUS_KEY
+//   cron (every 10 min):
+//     1. EDIT the status message in every chat (sent once, then edited in place)
+//     2. if an edit fails -> send a NEW status message to ADMIN_CHAT_ID only
+//     3. when sessions appear -> send ONE new "available" alert to every chat
+// Secrets: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_IDS (comma-separated), ADMIN_CHAT_ID
 
 const BASE = "https://cinematica.uz";
 const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -59,7 +60,7 @@ function statusMessage({ id, movie, sessions }) {
   lines.push(
     `🎟 <b>Status:</b> ${state}`,
     "",
-    "🔄 I check every 10 minutes. You'll get one alert when sessions appear, and then I stop.",
+    "🔄 I check every 10 minutes and update this message. When tickets go on sale, you’ll get a separate alert.",
     "",
     `🕐 Checked at ${now} (Tashkent)`,
     `🔗 ${BASE}/movies/${id}`,
@@ -67,47 +68,70 @@ function statusMessage({ id, movie, sessions }) {
   return lines.join("\n");
 }
 
-async function broadcast(env, text) {
-  const chats = env.TELEGRAM_CHAT_IDS.split(",").map((c) => c.trim()).filter(Boolean);
-  const results = await Promise.all(chats.map(async (chat_id) => {
-    const r = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ chat_id, text, parse_mode: "HTML", disable_web_page_preview: true }),
-    });
-    if (!r.ok) console.error(`Telegram failed for ${chat_id}: ${r.status} ${await r.text()}`);
-    return r.ok;
-  }));
-  return results.filter(Boolean).length === chats.length;
+async function tg(env, method, body) {
+  const r = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ parse_mode: "HTML", disable_web_page_preview: true, ...body }),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!d.ok) console.error(`Telegram ${method} failed for ${body.chat_id}: ${d.description || r.status}`);
+  return d;
 }
 
-async function check(env) {
-  if (await env.STATE.get("notified")) return "already notified";
+const chatIds = (env) => env.TELEGRAM_CHAT_IDS.split(",").map((c) => c.trim()).filter(Boolean);
+
+async function sendNew(env, chat_id, text) {
+  const d = await tg(env, "sendMessage", { chat_id, text });
+  return d.ok ? d.result.message_id : null;
+}
+
+// Keep one status message per chat, edited in place.
+async function updateStatus(env, text) {
+  for (const chat of chatIds(env)) {
+    const idKey = `status:${chat}`;
+    const failKey = `editfail:${chat}`;
+    const msgId = await env.STATE.get(idKey);
+
+    if (!msgId) { // first run for this chat: post the status message once
+      const id = await sendNew(env, chat, text);
+      if (id) await env.STATE.put(idKey, String(id));
+      continue;
+    }
+
+    const d = await tg(env, "editMessageText", { chat_id: chat, message_id: Number(msgId), text });
+    if (d.ok || /message is not modified/i.test(d.description || "")) {
+      await env.STATE.delete(failKey);
+      continue;
+    }
+
+    // Edit blocked: fresh message to the admin only, once per failure streak.
+    if (chat === env.ADMIN_CHAT_ID) {
+      const id = await sendNew(env, chat, text); // admin's own status: replace it
+      if (id) await env.STATE.put(idKey, String(id));
+    } else if (!(await env.STATE.get(failKey))) {
+      await sendNew(env, env.ADMIN_CHAT_ID, `⚠️ Couldn't edit the status message in chat ${chat} (${esc(d.description || "unknown error")}).\n\n${text}`);
+      await env.STATE.put(failKey, new Date().toISOString());
+    }
+  }
+}
+
+async function run(env) {
   const data = await load(env);
   console.log(`${data.movie.name}: ${data.sessions.length} bookable sessions`);
-  if (!data.sessions.length) return "not available";
-  if (await broadcast(env, availableMessage(data))) {
-    await env.STATE.put("notified", new Date().toISOString());
-    return "notified";
+  await updateStatus(env, statusMessage(data));
+
+  if (data.sessions.length && !(await env.STATE.get("notified"))) {
+    const text = availableMessage(data);
+    const results = await Promise.all(chatIds(env).map((c) => sendNew(env, c, text)));
+    if (results.every(Boolean)) await env.STATE.put("notified", new Date().toISOString());
+    else throw new Error("some alert sends failed; will retry next run");
+    console.log("alert sent");
   }
-  throw new Error("some Telegram sends failed; will retry next run");
 }
 
 export default {
   async scheduled(_event, env) {
-    console.log(await check(env));
-  },
-  async fetch(req, env) {
-    const url = new URL(req.url);
-    if (!env.STATUS_KEY || url.searchParams.get("key") !== env.STATUS_KEY) return new Response("Not found", { status: 404 });
-    if (url.pathname === "/status") {
-      const ok = await broadcast(env, statusMessage(await load(env)));
-      return new Response(ok ? "status sent" : "some sends failed", { status: ok ? 200 : 502 });
-    }
-    if (url.pathname === "/reset") {
-      await env.STATE.delete("notified");
-      return new Response("re-armed");
-    }
-    return new Response("Not found", { status: 404 });
+    await run(env);
   },
 };
