@@ -1,7 +1,7 @@
 name: cinema-watch
 on:
   schedule:
-    - cron: "*/10 * * * *"   # GitHub may delay runs a few minutes
+    - cron: "7,17,27,37,47,57 * * * *"   # off-peak minutes; GitHub often delays/skips crowded slots
   workflow_dispatch:
 
 permissions:
