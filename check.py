@@ -6,9 +6,10 @@ Env:
   TELEGRAM_BOT_TOKEN  bot token from @BotFather
   TELEGRAM_CHAT_IDS   comma-separated chat ids (your user id, the group id)
   DRY_RUN=1           print the message instead of sending
+  STATUS=1            always send a status/intro message (manual workflow)
 Exit codes: 0 = not available yet, 10 = available + notified, 1 = error.
 """
-import json, os, sys, urllib.request, urllib.parse
+import html, json, os, sys, urllib.request, urllib.parse
 from collections import defaultdict
 
 BASE = "https://cinematica.uz"
@@ -28,9 +29,9 @@ def build_message(movie_id, movie, sessions):
     by_cinema = defaultdict(lambda: defaultdict(list))
     for s in sessions:
         by_cinema[s["cinema"]][s["date"]].append(s)
-    lines = [f"🎬 <b>{movie['name']}</b> is now available to book!", ""]
+    lines = [f"🎬 <b>{html.escape(movie['name'])}</b> is now available to book!", ""]
     for cinema, days in by_cinema.items():
-        lines.append(f"📍 <b>{cinema}</b>")
+        lines.append(f"📍 <b>{html.escape(cinema)}</b>")
         for date in sorted(days, key=lambda d: tuple(reversed(d.split(".")))):
             times = sorted(x["time"] for x in days[date])
             lines.append(f"  {date}: {', '.join(times[:8])}" + (" …" if len(times) > 8 else ""))
@@ -38,6 +39,37 @@ def build_message(movie_id, movie, sessions):
     if prices:
         lines += ["", f"💰 from {prices[0]:,} UZS".replace(",", " ")]
     lines += ["", f"🔗 {BASE}/movies/{movie_id}"]
+    return "\n".join(lines)
+
+
+def build_status(movie_id, movie, sessions):
+    from datetime import datetime, timezone, timedelta
+    now = datetime.now(timezone(timedelta(hours=5))).strftime("%d.%m.%Y %H:%M")
+    if sessions:
+        state = "✅ <b>Available!</b> Tickets are on sale right now."
+    else:
+        state = "⏳ <b>Not available yet.</b> Tickets aren't on sale."
+    start = (movie.get("date_start") or "")[:10]
+    lines = [
+        "👋 <b>Hi! I'm the Cinematica Watch bot.</b>",
+        "",
+        "I keep an eye on cinematica.uz and message this chat the moment "
+        "tickets for a movie go on sale, so nobody has to keep refreshing the site.",
+        "",
+        f"🎬 <b>Watching:</b> {movie['name']}",
+    ]
+    if start:
+        y, m, d = start.split("-")
+        lines.append(f"📅 <b>Premiere date:</b> {d}.{m}.{y}")
+    lines += [
+        f"🎟 <b>Status:</b> {state}",
+        "",
+        "🔄 I check every ~10 minutes. You'll get one alert when sessions appear, "
+        "and then I stop.",
+        "",
+        f"🕐 Checked at {now} (Tashkent)",
+        f"🔗 {BASE}/movies/{movie_id}",
+    ]
     return "\n".join(lines)
 
 
@@ -57,13 +89,14 @@ def main():
     sessions = [s for s in get(f"/api/v1/repertory/movie/{movie_id}/grouped")["list"]
                 if not s.get("is_disabled") and not s.get("disable_sales")]
     print(f"{movie['name']} (id {movie_id}): {len(sessions)} bookable sessions")
-    if not sessions:
+    status = bool(os.environ.get("STATUS"))
+    if not sessions and not status:
         return 0
 
-    text = build_message(movie_id, movie, sessions)
+    text = build_status(movie_id, movie, sessions) if status else build_message(movie_id, movie, sessions)
     if os.environ.get("DRY_RUN"):
         print(text)
-        return 10
+        return 0 if status else 10
     token = os.environ["TELEGRAM_BOT_TOKEN"]
     failed = []
     for chat in filter(None, (c.strip() for c in os.environ["TELEGRAM_CHAT_IDS"].split(","))):
@@ -73,7 +106,9 @@ def main():
         except Exception as e:  # keep going so one bad chat doesn't block the others
             print(f"FAILED for {chat}: {e}", file=sys.stderr)
             failed.append(chat)
-    return 1 if failed else 10
+    if failed:
+        return 1
+    return 0 if status else 10
 
 
 if __name__ == "__main__":

@@ -1,0 +1,17 @@
+name: status-message
+on:
+  workflow_dispatch:   # manual only
+
+jobs:
+  status:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Send status message
+        env:
+          STATUS: "1"
+          MOVIE_ID: "1057"
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_IDS: ${{ secrets.TELEGRAM_CHAT_IDS }}
+        run: python3 check.py
